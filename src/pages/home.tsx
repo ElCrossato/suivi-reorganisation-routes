@@ -319,7 +319,7 @@ function ReorgView({
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [mainView, setMainView] = useState<"etapes" | "routes">(startOnRoutes ? "routes" : "etapes");
+  const [mainView, setMainView] = useState<"etapes" | "routes" | "suivi">(startOnRoutes ? "routes" : "etapes");
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<Set<string>>(new Set());
 
@@ -602,7 +602,8 @@ function ReorgView({
         {(
           [
             ["etapes", "Étapes NRO"],
-            ["routes", "Routes et pré-préparation"],
+            ["routes", "Routes et horaires"],
+            ["suivi", "Suivi par route"],
           ] as const
         ).map(([k, l]) => (
           <Button
@@ -618,8 +619,8 @@ function ReorgView({
         ))}
       </div>
 
-      {mainView === "routes" ? (
-        <RoutesPanel reorgId={reorg.id} depot={reorg.depot} />
+      {mainView !== "etapes" ? (
+        <RoutesPanel reorgId={reorg.id} depot={reorg.depot} mode={mainView} phaseNA={reorg.phaseNA} />
       ) : progQ.isError && !progQ.data ? (
         <ConnectorErrorState
           error={progQ.error}

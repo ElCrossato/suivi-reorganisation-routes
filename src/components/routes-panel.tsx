@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Clock, Loader2, Plus, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
@@ -20,7 +20,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ConnectorErrorState } from "@/components/states";
-import { PHASES } from "@/lib/nro-data";
+import { PHASES, type PhaseDef } from "@/lib/nro-data";
 import { SaveMismatchError } from "@/lib/nro-store";
 import {
   STATUTS,
@@ -38,33 +38,77 @@ import {
 } from "@/lib/nro-routes";
 import { cn } from "@/lib/utils";
 
-/** Étapes suivies par route : les éléments de l’étape A (pré-préparation). */
-const PREP = PHASES.find((p) => p.key === "A")!;
-const STEPS = PREP.tasks.flatMap((t) =>
-  t.subs?.length ? t.subs.map((s) => ({ code: s.code, title: s.title })) : [{ code: t.code, title: t.title }],
-);
-const STEP_CODES = STEPS.map((s) => s.code);
+/* ---------------- Étapes suivies par route : phases A à D (jusqu’à l’évaluation) ---------------- */
+
+interface Step {
+  code: string;
+  title: string;
+  task: string;
+}
+interface TrackedPhase {
+  key: string;
+  name: string;
+  tasks: { code: string; title: string; steps: Step[] }[];
+  steps: Step[];
+  codes: string[];
+}
+
+const TRACKED_KEYS = ["A", "B", "C", "D"];
+const TRACKED: TrackedPhase[] = PHASES.filter((p) => TRACKED_KEYS.includes(p.key)).map((p: PhaseDef) => {
+  const tasks = p.tasks.map((t) => ({
+    code: t.code,
+    title: t.title,
+    steps: t.subs?.length
+      ? t.subs.map((s) => ({ code: s.code, title: s.title, task: t.code }))
+      : [{ code: t.code, title: t.title, task: t.code }],
+  }));
+  const steps = tasks.flatMap((t) => t.steps);
+  return { key: p.key, name: p.name, tasks, steps, codes: steps.map((s) => s.code) };
+});
+
 const NONE = "__aucun";
+const ALL = "__toutes";
 const EMPTY: RoutesData = { routes: [], horaires: [] };
 
 const errMsg = (e: unknown) =>
   e instanceof SaveMismatchError ? e.message : "L’enregistrement dans Firebase a échoué. Réessayez.";
-const doneCount = (r: RouteRec) => STEP_CODES.filter((c) => r.done.includes(c)).length;
-const isComplete = (r: RouteRec) => doneCount(r) === STEP_CODES.length;
+const countIn = (r: RouteRec, codes: string[]) => codes.filter((c) => r.done.includes(c)).length;
 
 type View = "all" | "todo" | "done";
 type StatFilter = "all" | Statut;
+export type RoutesMode = "routes" | "suivi";
 
-export function RoutesPanel({ reorgId, depot }: { reorgId: string; depot: string }) {
+export function RoutesPanel({
+  reorgId,
+  depot,
+  mode,
+  phaseNA = [],
+}: {
+  reorgId: string;
+  depot: string;
+  mode: RoutesMode;
+  phaseNA?: string[];
+}) {
   const qc = useQueryClient();
   const key = ["nro", "routes", reorgId] as const;
   const wKey = ["nro", "routes-w", reorgId] as const;
   const q = useQuery({ queryKey: key, queryFn: () => fetchRoutes(reorgId), staleTime: 30_000 });
   const data = q.data ?? EMPTY;
 
+  const phases = useMemo(() => TRACKED.filter((p) => !phaseNA.includes(p.key)), [phaseNA]);
+  const allCodes = useMemo(() => phases.flatMap((p) => p.codes), [phases]);
+
+  const [phaseKey, setPhaseKey] = useState<string>("");
+  const [taskCode, setTaskCode] = useState<string>(ALL);
   const [view, setView] = useState<View>("all");
   const [stat, setStat] = useState<StatFilter>("all");
   const [toDelete, setToDelete] = useState<RouteRec | null>(null);
+
+  const phase = phases.find((p) => p.key === phaseKey) ?? phases[0];
+  const task = phase?.tasks.find((t) => t.code === taskCode);
+  const colTasks = phase ? (task ? [task] : phase.tasks) : [];
+  const cols = colTasks.flatMap((t) => t.steps);
+  const colCodes = cols.map((s) => s.code);
 
   const settle = () => {
     if (qc.isMutating({ mutationKey: wKey }) <= 1) void qc.invalidateQueries({ queryKey: key });
@@ -145,21 +189,18 @@ export function RoutesPanel({ reorgId, depot }: { reorgId: string; depot: string
     onSettled: settle,
   });
 
-  const toggle = (ids: string[], code: string, on: boolean) =>
+  /** Coche / décoche une ou plusieurs étapes pour une ou plusieurs routes. */
+  const setSteps = (ids: string[], codes: string[], on: boolean) => {
+    if (!ids.length || !codes.length) return;
     editM.mutate({
       ids,
-      write: (id) => setStep(reorgId, id, [code], on),
+      write: (id) => setStep(reorgId, id, codes, on),
       change: (r) => ({
         ...r,
-        done: on ? (r.done.includes(code) ? r.done : [...r.done, code]) : r.done.filter((c) => c !== code),
+        done: on ? Array.from(new Set([...r.done, ...codes])) : r.done.filter((c) => !codes.includes(c)),
       }),
     });
-  const setAllSteps = (id: string, on: boolean) =>
-    editM.mutate({
-      ids: [id],
-      write: (rid) => setStep(reorgId, rid, STEP_CODES, on),
-      change: (r) => ({ ...r, done: on ? [...STEP_CODES] : [] }),
-    });
+  };
   const setHoraire = (id: string, horaire: string) =>
     editM.mutate({ ids: [id], write: (rid) => updateRoute(reorgId, rid, { horaire }), change: (r) => ({ ...r, horaire }) });
   const setStatut = (id: string, statut: Statut) =>
@@ -168,18 +209,21 @@ export function RoutesPanel({ reorgId, depot }: { reorgId: string; depot: string
   /* ----- calculs ----- */
 
   const routes = data.routes;
+  const isDone = (r: RouteRec, codes: string[]) => codes.length > 0 && countIn(r, codes) === codes.length;
   const stats = useMemo(() => {
-    const complete = routes.filter(isComplete).length;
     const tp = routes.filter((r) => r.statut === "Temps plein").length;
     const tpa = routes.filter((r) => r.statut === "Temps partiel").length;
-    const perStep = Object.fromEntries(STEP_CODES.map((c) => [c, routes.filter((r) => r.done.includes(c)).length]));
-    return { complete, tp, tpa, perStep };
-  }, [routes]);
+    const allDone = routes.filter((r) => allCodes.length > 0 && countIn(r, allCodes) === allCodes.length).length;
+    const perPhase = Object.fromEntries(
+      phases.map((p) => [p.key, routes.filter((r) => countIn(r, p.codes) === p.codes.length).length]),
+    );
+    return { tp, tpa, allDone, perPhase };
+  }, [routes, phases, allCodes]);
 
   const shown = routes.filter(
     (r) =>
       (stat === "all" || r.statut === stat) &&
-      (view === "all" || (view === "done" ? isComplete(r) : !isComplete(r))),
+      (view === "all" || (view === "done" ? isDone(r, colCodes) : !isDone(r, colCodes))),
   );
   const horaireLabels = data.horaires.map((h) => h.label);
 
@@ -201,299 +245,501 @@ export function RoutesPanel({ reorgId, depot }: { reorgId: string; depot: string
     );
   }
 
-  return (
-    <section id="etape" tabIndex={-1} aria-labelledby="routes-titre" className="flex flex-col gap-4 outline-none">
-      <div className="flex flex-wrap items-end gap-x-6 gap-y-2">
-        <h2 id="routes-titre" className="text-lg font-semibold">
-          Routes du bureau
-        </h2>
-        <dl className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
-          {(
-            [
-              ["Routes", routes.length],
-              ["Temps plein", stats.tp],
-              ["Temps partiel", stats.tpa],
-              ["Pré-préparation complète", `${stats.complete}/${routes.length}`],
-            ] as const
-          ).map(([k, v]) => (
-            <div key={k} className="flex items-baseline gap-1.5">
-              <dt className="text-muted-foreground">{k}</dt>
-              <dd className="font-semibold tabular-nums">{v}</dd>
+  const filters = (
+    <>
+      <div role="group" aria-label="Filtrer par avancement" className="flex gap-0.5 rounded-full bg-muted p-1">
+        {(
+          [
+            ["all", "Toutes"],
+            ["todo", "Incomplètes"],
+            ["done", "Complètes"],
+          ] as const
+        ).map(([k, l]) => (
+          <Button
+            key={k}
+            size="sm"
+            variant={view === k ? "default" : "ghost"}
+            aria-pressed={view === k}
+            onClick={() => setView(k)}
+            className="h-7 rounded-full px-3.5"
+          >
+            {l}
+          </Button>
+        ))}
+      </div>
+      <div role="group" aria-label="Filtrer par statut" className="flex gap-0.5 rounded-full bg-muted p-1">
+        {(
+          [
+            ["all", "Tous statuts"],
+            ["Temps plein", "Temps plein"],
+            ["Temps partiel", "Temps partiel"],
+          ] as const
+        ).map(([k, l]) => (
+          <Button
+            key={k}
+            size="sm"
+            variant={stat === k ? "default" : "ghost"}
+            aria-pressed={stat === k}
+            onClick={() => setStat(k)}
+            className="h-7 rounded-full px-3.5"
+          >
+            {l}
+          </Button>
+        ))}
+      </div>
+      {q.isFetching && <Loader2 className="ml-auto size-4 animate-spin text-muted-foreground" aria-label="Actualisation" />}
+    </>
+  );
+
+  const deleteDialog = (
+    <AlertDialog open={!!toDelete} onOpenChange={(v) => !v && setToDelete(null)}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Supprimer la route {toDelete?.name} ?</AlertDialogTitle>
+          <AlertDialogDescription>
+            La route et tout son suivi d’étapes seront supprimés pour toute l’équipe.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Annuler</AlertDialogCancel>
+          <AlertDialogAction onClick={() => toDelete && deleteM.mutate({ id: toDelete.id, kind: "route" })}>
+            Supprimer
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+
+  /* ================= Onglet « Routes et horaires » ================= */
+  if (mode === "routes") {
+    return (
+      <section id="etape" tabIndex={-1} aria-labelledby="routes-titre" className="flex flex-col gap-4 outline-none">
+        <div className="flex flex-wrap items-end gap-x-6 gap-y-2">
+          <h2 id="routes-titre" className="text-lg font-semibold">
+            Routes du bureau
+          </h2>
+          <dl className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+            {(
+              [
+                ["Routes", routes.length],
+                ["Temps plein", stats.tp],
+                ["Temps partiel", stats.tpa],
+                ["Suivi complet (A à D)", `${stats.allDone}/${routes.length}`],
+              ] as const
+            ).map(([k, v]) => (
+              <div key={k} className="flex items-baseline gap-1.5">
+                <dt className="text-muted-foreground">{k}</dt>
+                <dd className="font-semibold tabular-nums">{v}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
+          <HorairesCard
+            horaires={data.horaires}
+            used={(label) => routes.filter((r) => r.horaire === label).length}
+            adding={horaireM.isPending}
+            onAdd={(label) => {
+              if (horaireLabels.some((h) => h.toLowerCase() === label.toLowerCase())) {
+                toast.error("Cet horaire existe déjà.");
+                return false;
+              }
+              horaireM.mutate(label);
+              return true;
+            }}
+            onRemove={(id) => deleteM.mutate({ id, kind: "horaire" })}
+          />
+          <AddRoutesCard
+            depot={depot}
+            horaires={horaireLabels}
+            pending={addRoutesM.isPending}
+            existing={routes.map((r) => r.name)}
+            onAdd={(v) => addRoutesM.mutate(v)}
+          />
+        </div>
+
+        <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
+          <div className="flex flex-wrap items-center gap-2 border-b px-4 py-3">
+            <h3 className="mr-2 font-semibold">Liste des routes</h3>
+            {filters}
+          </div>
+          {routes.length === 0 ? (
+            <p className="p-8 text-center text-sm text-muted-foreground">Aucune route pour ce bureau.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-sm">
+                <caption className="sr-only">Routes du bureau, horaire, statut et avancement par phase</caption>
+                <thead>
+                  <tr className="border-b bg-muted/40 text-left">
+                    <th scope="col" className="px-3 py-2 font-semibold">Route</th>
+                    <th scope="col" className="px-2 py-2 font-semibold">Horaire</th>
+                    <th scope="col" className="px-2 py-2 font-semibold">Statut</th>
+                    {phases.map((p) => (
+                      <th key={p.key} scope="col" className="px-2 py-2 text-center font-semibold">
+                        <abbr title={p.name} className="no-underline">{p.key}</abbr>
+                        <span className="sr-only"> {p.name}</span>
+                      </th>
+                    ))}
+                    <th scope="col" className="px-3 py-2 font-semibold">Total</th>
+                    <th scope="col" className="px-2 py-2">
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {routes
+                    .filter(
+                      (r) =>
+                        (stat === "all" || r.statut === stat) &&
+                        (view === "all" || (view === "done" ? isDone(r, allCodes) : !isDone(r, allCodes))),
+                    )
+                    .map((r) => {
+                      const opts =
+                        r.horaire && !horaireLabels.includes(r.horaire) ? [...horaireLabels, r.horaire] : horaireLabels;
+                      const n = countIn(r, allCodes);
+                      const complete = n === allCodes.length && allCodes.length > 0;
+                      return (
+                        <tr key={r.id} className={cn("hover:bg-muted/40", complete && "bg-green-50 dark:bg-green-950/40")}>
+                          <th scope="row" className="px-3 py-1.5 text-left font-semibold">{r.name}</th>
+                          <td className="px-2 py-1.5">
+                            <Select value={r.horaire || NONE} onValueChange={(v) => setHoraire(r.id, v === NONE ? "" : v)}>
+                              <SelectTrigger size="sm" className="h-8 w-40" aria-label={`Horaire de la route ${r.name}`}>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value={NONE}>Aucun horaire</SelectItem>
+                                {opts.map((h) => (
+                                  <SelectItem key={h} value={h}>{h}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </td>
+                          <td className="px-2 py-1.5">
+                            <Select value={r.statut || NONE} onValueChange={(v) => v !== NONE && setStatut(r.id, v as Statut)}>
+                              <SelectTrigger size="sm" className="h-8 w-36" aria-label={`Statut de la route ${r.name}`}>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {!r.statut && (
+                                  <SelectItem value={NONE} disabled>À préciser</SelectItem>
+                                )}
+                                {STATUTS.map((s) => (
+                                  <SelectItem key={s} value={s}>{s}</SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </td>
+                          {phases.map((p) => {
+                            const c = countIn(r, p.codes);
+                            const ok = c === p.codes.length;
+                            return (
+                              <td key={p.key} className="px-2 py-1.5 text-center tabular-nums">
+                                <span className={cn("text-xs", ok ? "font-semibold text-green-700 dark:text-green-400" : "text-muted-foreground")}>
+                                  {ok ? "✓" : `${c}/${p.codes.length}`}
+                                </span>
+                                <span className="sr-only">{ok ? " complète" : ""}</span>
+                              </td>
+                            );
+                          })}
+                          <td className="px-3 py-1.5">
+                            <div className="flex items-center gap-2 whitespace-nowrap">
+                              {complete ? (
+                                <CheckCircle2 className="size-4 text-green-700 dark:text-green-400" aria-hidden="true" />
+                              ) : (
+                                <Clock className="size-4 text-muted-foreground" aria-hidden="true" />
+                              )}
+                              <span className="font-semibold tabular-nums">
+                                {allCodes.length ? Math.round((n / allCodes.length) * 100) : 0} %
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-2 py-1.5 text-right">
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="size-8"
+                              aria-label={`Supprimer la route ${r.name}`}
+                              onClick={() => setToDelete(r)}
+                            >
+                              <Trash2 aria-hidden="true" />
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
             </div>
-          ))}
-        </dl>
+          )}
+          <p className="border-t px-4 py-2.5 text-xs text-muted-foreground">
+            Les étapes se cochent route par route dans l’onglet « Suivi par route ».
+          </p>
+        </div>
+        {deleteDialog}
+      </section>
+    );
+  }
+
+  /* ================= Onglet « Suivi par route » ================= */
+  if (!phase) {
+    return (
+      <p className="rounded-xl border bg-card p-8 text-center text-sm text-muted-foreground">
+        Les phases A à D sont toutes marquées « non applicable » pour cette réorganisation.
+      </p>
+    );
+  }
+  if (routes.length === 0) {
+    return (
+      <p className="rounded-xl border bg-card p-8 text-center text-sm text-muted-foreground">
+        Aucune route pour ce bureau. Ajoutez-les d’abord dans l’onglet « Routes et horaires ».
+      </p>
+    );
+  }
+
+  return (
+    <section id="etape" tabIndex={-1} aria-labelledby="suivi-titre" className="flex flex-col gap-4 outline-none">
+      <div className="flex flex-wrap items-end gap-x-6 gap-y-2">
+        <h2 id="suivi-titre" className="text-lg font-semibold">
+          Suivi des étapes par route
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          Phases A à D (jusqu’à l’évaluation) · {stats.allDone}/{routes.length} routes complètes
+        </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
-        <HorairesCard
-          horaires={data.horaires}
-          used={(label) => routes.filter((r) => r.horaire === label).length}
-          adding={horaireM.isPending}
-          onAdd={(label) => {
-            if (horaireLabels.some((h) => h.toLowerCase() === label.toLowerCase())) {
-              toast.error("Cet horaire existe déjà.");
-              return false;
-            }
-            horaireM.mutate(label);
-            return true;
-          }}
-          onRemove={(id) => deleteM.mutate({ id, kind: "horaire" })}
-        />
-        <AddRoutesCard
-          depot={depot}
-          horaires={horaireLabels}
-          pending={addRoutesM.isPending}
-          existing={routes.map((r) => r.name)}
-          onAdd={(v) => addRoutesM.mutate(v)}
-        />
-      </div>
+      <nav aria-label="Phases" className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+        {phases.map((p) => {
+          const active = p.key === phase.key;
+          const n = stats.perPhase[p.key] ?? 0;
+          return (
+            <button
+              key={p.key}
+              type="button"
+              aria-pressed={active}
+              onClick={() => {
+                setPhaseKey(p.key);
+                setTaskCode(ALL);
+              }}
+              className={cn(
+                "flex items-center gap-3 rounded-xl border bg-card px-3 py-2.5 text-left shadow-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                active ? "border-primary ring-2 ring-primary/30" : "hover:bg-muted/50",
+              )}
+            >
+              <span
+                className={cn(
+                  "flex size-9 shrink-0 items-center justify-center rounded-lg text-base font-bold",
+                  active ? "bg-primary text-primary-foreground" : "bg-muted",
+                )}
+              >
+                {p.key}
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-semibold">{p.name}</span>
+                <span className="block text-xs text-muted-foreground tabular-nums">
+                  {n}/{routes.length} routes complètes · {p.codes.length} étapes
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </nav>
 
       <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
         <div className="flex flex-wrap items-center gap-2 border-b px-4 py-3">
-          <h3 className="mr-2 font-semibold">Pré-préparation par route</h3>
-          <div role="group" aria-label="Filtrer par avancement" className="flex gap-0.5 rounded-full bg-muted p-1">
-            {(
-              [
-                ["all", "Toutes"],
-                ["todo", "Incomplètes"],
-                ["done", "Complètes"],
-              ] as const
-            ).map(([k, l]) => (
-              <Button
-                key={k}
-                size="sm"
-                variant={view === k ? "default" : "ghost"}
-                aria-pressed={view === k}
-                onClick={() => setView(k)}
-                className="h-7 rounded-full px-3.5"
-              >
-                {l}
-              </Button>
-            ))}
-          </div>
-          <div role="group" aria-label="Filtrer par statut" className="flex gap-0.5 rounded-full bg-muted p-1">
-            {(
-              [
-                ["all", "Tous statuts"],
-                ["Temps plein", "Temps plein"],
-                ["Temps partiel", "Temps partiel"],
-              ] as const
-            ).map(([k, l]) => (
-              <Button
-                key={k}
-                size="sm"
-                variant={stat === k ? "default" : "ghost"}
-                aria-pressed={stat === k}
-                onClick={() => setStat(k)}
-                className="h-7 rounded-full px-3.5"
-              >
-                {l}
-              </Button>
-            ))}
-          </div>
-          {q.isFetching && <Loader2 className="ml-auto size-4 animate-spin text-muted-foreground" aria-label="Actualisation" />}
+          <h3 className="mr-2 font-semibold">
+            {phase.key} · {phase.name}
+          </h3>
+          <Select value={task ? task.code : ALL} onValueChange={setTaskCode}>
+            <SelectTrigger size="sm" className="h-8 w-56" aria-label="Tâche affichée">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ALL}>Toutes les tâches ({phase.codes.length} étapes)</SelectItem>
+              {phase.tasks.map((t) => (
+                <SelectItem key={t.code} value={t.code}>
+                  {t.code} — {t.title.length > 48 ? t.title.slice(0, 47) + "…" : t.title}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {filters}
         </div>
 
-        {routes.length === 0 ? (
-          <p className="p-8 text-center text-sm text-muted-foreground">Aucune route pour ce bureau.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-sm">
-              <caption className="sr-only">
-                Étapes de pré-préparation (A) faites pour chaque route, {shown.length} routes affichées
-              </caption>
-              <thead>
-                <tr className="border-b bg-muted/40 text-left">
-                  <th scope="col" className="sticky left-0 z-10 bg-muted px-3 py-2 font-semibold">
-                    Route
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-sm">
+            <caption className="sr-only">
+              Étapes de la phase {phase.key} {phase.name} faites pour chaque route, {shown.length} routes affichées
+            </caption>
+            <thead>
+              <tr className="border-b bg-muted/60 text-xs">
+                <td className="sticky left-0 z-10 bg-muted" />
+                {colTasks.map((t) => (
+                  <th
+                    key={t.code}
+                    scope="colgroup"
+                    colSpan={t.steps.length}
+                    title={t.title}
+                    className="border-l px-1 py-1 text-center font-mono font-semibold"
+                  >
+                    {t.code}
                   </th>
-                  <th scope="col" className="px-2 py-2 font-semibold">
-                    Horaire
+                ))}
+                <td colSpan={2} className="border-l" />
+              </tr>
+              <tr className="border-b bg-muted/40 text-left">
+                <th scope="col" className="sticky left-0 z-10 bg-muted px-3 py-2 font-semibold">
+                  Route
+                </th>
+                {cols.map((s, i) => (
+                  <th
+                    key={s.code}
+                    scope="col"
+                    className={cn(
+                      "px-1 py-2 text-center font-mono text-[11px] font-semibold whitespace-nowrap",
+                      (i === 0 || cols[i - 1].task !== s.task) && "border-l",
+                    )}
+                    title={s.title}
+                  >
+                    <abbr title={s.title} className="no-underline">
+                      {s.code === s.task ? s.code : s.code.slice(s.task.length + 1)}
+                    </abbr>
+                    <span className="sr-only"> {s.code} {s.title}</span>
                   </th>
-                  <th scope="col" className="px-2 py-2 font-semibold">
-                    Statut
-                  </th>
-                  {STEPS.map((s) => (
-                    <th key={s.code} scope="col" className="px-1 py-2 text-center font-mono text-xs font-semibold" title={s.title}>
-                      <abbr title={s.title} className="no-underline">
-                        {s.code}
-                      </abbr>
-                      <span className="sr-only"> {s.title}</span>
-                    </th>
-                  ))}
-                  <th scope="col" className="px-3 py-2 font-semibold">
-                    Avancement
-                  </th>
-                  <th scope="col" className="px-2 py-2">
-                    <span className="sr-only">Actions</span>
-                  </th>
-                </tr>
-                <tr className="border-b text-xs">
-                  <th scope="row" colSpan={3} className="sticky left-0 z-10 bg-card px-3 py-1.5 text-left font-medium">
-                    Toutes les routes affichées
-                  </th>
-                  {STEPS.map((s) => {
-                    const all = shown.length > 0 && shown.every((r) => r.done.includes(s.code));
-                    return (
-                      <td key={s.code} className="px-1 py-1.5 text-center">
-                        <Checkbox
-                          checked={all}
-                          disabled={shown.length === 0}
-                          aria-label={`${s.code} ${s.title} : cocher pour toutes les routes affichées`}
-                          onCheckedChange={(v) =>
-                            toggle(
-                              shown.filter((r) => r.done.includes(s.code) !== !!v).map((r) => r.id),
-                              s.code,
-                              !!v,
-                            )
-                          }
-                        />
-                        <div className="mt-0.5 tabular-nums text-muted-foreground">
-                          {stats.perStep[s.code]}/{routes.length}
-                        </div>
-                      </td>
-                    );
-                  })}
-                  <td colSpan={2} />
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {shown.length === 0 && (
-                  <tr>
-                    <td colSpan={STEPS.length + 5} className="p-6 text-center text-muted-foreground">
-                      Aucune route ne correspond.
-                    </td>
-                  </tr>
-                )}
-                {shown.map((r) => {
-                  const n = doneCount(r);
-                  const complete = n === STEP_CODES.length;
-                  const opts = r.horaire && !horaireLabels.includes(r.horaire) ? [...horaireLabels, r.horaire] : horaireLabels;
+                ))}
+                <th scope="col" className="border-l px-3 py-2 font-semibold">
+                  Avancement
+                </th>
+                <th scope="col" className="px-2 py-2">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+              <tr className="border-b text-xs">
+                <th scope="row" className="sticky left-0 z-10 bg-card px-3 py-1.5 text-left font-medium whitespace-nowrap">
+                  Toutes les routes affichées
+                </th>
+                {cols.map((s, i) => {
+                  const all = shown.length > 0 && shown.every((r) => r.done.includes(s.code));
+                  const n = routes.filter((r) => r.done.includes(s.code)).length;
                   return (
-                    <tr key={r.id} className={cn("hover:bg-muted/40", complete && "bg-green-50 dark:bg-green-950/40")}>
-                      <th scope="row" className={cn("sticky left-0 z-10 px-3 py-1.5 text-left font-semibold", complete ? "bg-green-50 dark:bg-green-950" : "bg-card")}>
-                        {r.name}
-                      </th>
-                      <td className="px-2 py-1.5">
-                        <Select
-                          value={r.horaire || NONE}
-                          onValueChange={(v) => setHoraire(r.id, v === NONE ? "" : v)}
-                        >
-                          <SelectTrigger size="sm" className="h-8 w-40" aria-label={`Horaire de la route ${r.name}`}>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value={NONE}>Aucun horaire</SelectItem>
-                            {opts.map((h) => (
-                              <SelectItem key={h} value={h}>
-                                {h}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <Select
-                          value={r.statut || NONE}
-                          onValueChange={(v) => v !== NONE && setStatut(r.id, v as Statut)}
-                        >
-                          <SelectTrigger size="sm" className="h-8 w-36" aria-label={`Statut de la route ${r.name}`}>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {!r.statut && (
-                              <SelectItem value={NONE} disabled>
-                                À préciser
-                              </SelectItem>
-                            )}
-                            {STATUTS.map((s) => (
-                              <SelectItem key={s} value={s}>
-                                {s}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </td>
-                      {STEPS.map((s) => (
-                        <td key={s.code} className="px-1 py-1.5 text-center">
-                          <Checkbox
-                            checked={r.done.includes(s.code)}
-                            aria-label={`Route ${r.name} : ${s.code} ${s.title}`}
-                            onCheckedChange={(v) => toggle([r.id], s.code, !!v)}
-                          />
-                        </td>
-                      ))}
-                      <td className="px-3 py-1.5">
-                        <div className="flex items-center gap-2 whitespace-nowrap">
-                          {complete ? (
-                            <CheckCircle2 className="size-4 text-green-700 dark:text-green-400" aria-hidden="true" />
-                          ) : (
-                            <Clock className="size-4 text-muted-foreground" aria-hidden="true" />
-                          )}
-                          <span className="font-semibold tabular-nums">
-                            {n}/{STEP_CODES.length}
-                          </span>
-                          <span className="text-xs">{complete ? "Complète" : "Incomplète"}</span>
-                        </div>
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <div className="flex items-center justify-end gap-1">
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => setAllSteps(r.id, !complete)}
-                            aria-label={complete ? `Tout décocher pour la route ${r.name}` : `Tout cocher pour la route ${r.name}`}
-                          >
-                            {complete ? "Tout décocher" : "Tout cocher"}
-                          </Button>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="size-8"
-                            aria-label={`Supprimer la route ${r.name}`}
-                            onClick={() => setToDelete(r)}
-                          >
-                            <Trash2 aria-hidden="true" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
+                    <td
+                      key={s.code}
+                      className={cn("px-1 py-1.5 text-center", (i === 0 || cols[i - 1].task !== s.task) && "border-l")}
+                    >
+                      <Checkbox
+                        checked={all}
+                        disabled={shown.length === 0}
+                        aria-label={`${s.code} ${s.title} : cocher pour toutes les routes affichées`}
+                        onCheckedChange={(v) =>
+                          setSteps(
+                            shown.filter((r) => r.done.includes(s.code) !== !!v).map((r) => r.id),
+                            [s.code],
+                            !!v,
+                          )
+                        }
+                      />
+                      <div className="mt-0.5 tabular-nums text-muted-foreground">
+                        {n}/{routes.length}
+                      </div>
+                    </td>
                   );
                 })}
-              </tbody>
-            </table>
-          </div>
-        )}
+                <td colSpan={2} className="border-l" />
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {shown.length === 0 && (
+                <tr>
+                  <td colSpan={cols.length + 3} className="p-6 text-center text-muted-foreground">
+                    Aucune route ne correspond.
+                  </td>
+                </tr>
+              )}
+              {shown.map((r) => {
+                const n = countIn(r, colCodes);
+                const complete = n === colCodes.length;
+                return (
+                  <tr key={r.id} className={cn("hover:bg-muted/40", complete && "bg-green-50 dark:bg-green-950/40")}>
+                    <th
+                      scope="row"
+                      className={cn(
+                        "sticky left-0 z-10 px-3 py-1.5 text-left whitespace-nowrap",
+                        complete ? "bg-green-50 dark:bg-green-950" : "bg-card",
+                      )}
+                    >
+                      <span className="font-semibold">{r.name}</span>
+                      {(r.statut || r.horaire) && (
+                        <span className="block text-[11px] font-normal text-muted-foreground">
+                          {[r.statut, r.horaire].filter(Boolean).join(" · ")}
+                        </span>
+                      )}
+                    </th>
+                    {cols.map((s, i) => (
+                      <td
+                        key={s.code}
+                        className={cn("px-1 py-1.5 text-center", (i === 0 || cols[i - 1].task !== s.task) && "border-l")}
+                      >
+                        <Checkbox
+                          checked={r.done.includes(s.code)}
+                          aria-label={`Route ${r.name} : ${s.code} ${s.title}`}
+                          onCheckedChange={(v) => setSteps([r.id], [s.code], !!v)}
+                        />
+                      </td>
+                    ))}
+                    <td className="border-l px-3 py-1.5">
+                      <div className="flex items-center gap-2 whitespace-nowrap">
+                        {complete ? (
+                          <CheckCircle2 className="size-4 text-green-700 dark:text-green-400" aria-hidden="true" />
+                        ) : (
+                          <Clock className="size-4 text-muted-foreground" aria-hidden="true" />
+                        )}
+                        <span className="font-semibold tabular-nums">
+                          {n}/{colCodes.length}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-2 py-1.5">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => setSteps([r.id], colCodes, !complete)}
+                        aria-label={complete ? `Tout décocher pour la route ${r.name}` : `Tout cocher pour la route ${r.name}`}
+                      >
+                        {complete ? "Tout décocher" : "Tout cocher"}
+                      </Button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
 
         <details className="border-t px-4 py-3 text-sm">
-          <summary className="cursor-pointer font-medium">Légende des étapes A</summary>
-          <ul className="mt-2 grid gap-1 sm:grid-cols-2">
-            {STEPS.map((s) => (
-              <li key={s.code} className="flex gap-2">
-                <span className="w-14 shrink-0 font-mono text-xs font-semibold">{s.code}</span>
-                <span>{s.title}</span>
-              </li>
+          <summary className="cursor-pointer font-medium">Légende des étapes {phase.key}</summary>
+          <div className="mt-2 flex flex-col gap-3">
+            {colTasks.map((t) => (
+              <Fragment key={t.code}>
+                <div>
+                  <p className="font-semibold">
+                    <span className="font-mono">{t.code}</span> — {t.title}
+                  </p>
+                  {t.steps.length > 1 || t.steps[0].code !== t.code ? (
+                    <ul className="mt-1 grid gap-1 pl-4 sm:grid-cols-2">
+                      {t.steps.map((s) => (
+                        <li key={s.code} className="flex gap-2">
+                          <span className="w-16 shrink-0 font-mono text-xs font-semibold">{s.code}</span>
+                          <span>{s.title}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </Fragment>
             ))}
-          </ul>
+          </div>
         </details>
       </div>
-
-      <AlertDialog open={!!toDelete} onOpenChange={(v) => !v && setToDelete(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Supprimer la route {toDelete?.name} ?</AlertDialogTitle>
-            <AlertDialogDescription>
-              La route et son suivi de pré-préparation seront supprimés pour toute l’équipe pour toute l’équipe.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Annuler</AlertDialogCancel>
-            <AlertDialogAction onClick={() => toDelete && deleteM.mutate({ id: toDelete.id, kind: "route" })}>
-              Supprimer
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </section>
   );
 }
