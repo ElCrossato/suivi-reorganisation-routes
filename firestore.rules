@@ -1,0 +1,28 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // CPC Compte de Dépenses (déjà en place) : chaque compte Google voit seulement ses données.
+    match /utilisateurs/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+
+    // Suivi Réorganisation Routes : réservé aux membres de l'équipe.
+    // Un membre = un document dont l'identifiant est son adresse Gmail dans « nro_membres ».
+    function estMembre() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && exists(/databases/$(database)/documents/nro_membres/$(request.auth.token.email));
+    }
+
+    match /nro_reorganisations/{reorgId} {
+      allow read, write: if estMembre();
+    }
+
+    // Chacun peut seulement vérifier sa propre inscription ; l'ajout se fait dans la console Firebase.
+    match /nro_membres/{email} {
+      allow read: if request.auth != null && request.auth.token.email == email;
+      allow write: if false;
+    }
+  }
+}
