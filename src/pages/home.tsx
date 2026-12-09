@@ -620,7 +620,7 @@ function ReorgView({
       </div>
 
       {mainView !== "etapes" ? (
-        <RoutesPanel reorgId={reorg.id} depot={reorg.depot} mode={mainView} phaseNA={reorg.phaseNA} />
+        <RoutesPanel reorgId={reorg.id} depot={reorg.depot} depotCode={reorg.depotCode} mode={mainView} phaseNA={reorg.phaseNA} />
       ) : progQ.isError && !progQ.data ? (
         <ConnectorErrorState
           error={progQ.error}

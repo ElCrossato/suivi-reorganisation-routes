@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Clock, Loader2, Plus, Trash2, X } from "lucide-react";
+import { CheckCircle2, ClipboardCheck, Clock, Loader2, Plus, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,6 +37,8 @@ import {
   type Statut,
 } from "@/lib/nro-routes";
 import { cn } from "@/lib/utils";
+import { RouteVerif } from "@/components/route-verif";
+import { deleteVerif, fetchVerifs, summary, type VerifRow } from "@/lib/nro-verif";
 
 /* ---------------- Étapes suivies par route : phases A à D (jusqu’à l’évaluation) ---------------- */
 
@@ -81,11 +83,13 @@ export type RoutesMode = "routes" | "suivi";
 export function RoutesPanel({
   reorgId,
   depot,
+  depotCode = "",
   mode,
   phaseNA = [],
 }: {
   reorgId: string;
   depot: string;
+  depotCode?: string;
   mode: RoutesMode;
   phaseNA?: string[];
 }) {
@@ -103,6 +107,10 @@ export function RoutesPanel({
   const [view, setView] = useState<View>("all");
   const [stat, setStat] = useState<StatFilter>("all");
   const [toDelete, setToDelete] = useState<RouteRec | null>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const vKey = ["nro", "verifs", reorgId] as const;
+  const vq = useQuery({ queryKey: vKey, queryFn: () => fetchVerifs(reorgId), staleTime: 30_000 });
+  const verifs: Record<string, VerifRow> = vq.data ?? {};
 
   const phase = phases.find((p) => p.key === phaseKey) ?? phases[0];
   const task = phase?.tasks.find((t) => t.code === taskCode);
@@ -146,8 +154,14 @@ export function RoutesPanel({
   const deleteM = useMutation({
     mutationKey: wKey,
     retry: false,
-    mutationFn: (v: { id: string; kind: "route" | "horaire" }) =>
-      v.kind === "route" ? deleteRoute(reorgId, v.id) : deleteHoraire(reorgId, v.id),
+    mutationFn: async (v: { id: string; kind: "route" | "horaire" }) => {
+      if (v.kind === "horaire") return deleteHoraire(reorgId, v.id);
+      await deleteRoute(reorgId, v.id);
+      if (qc.getQueryData<Record<string, VerifRow>>(vKey)?.[v.id]) {
+        await deleteVerif(reorgId, v.id);
+        void qc.invalidateQueries({ queryKey: vKey });
+      }
+    },
     onMutate: async (v) => {
       await qc.cancelQueries({ queryKey: key });
       const prev = qc.getQueryData<RoutesData>(key);
@@ -481,6 +495,32 @@ export function RoutesPanel({
     );
   }
 
+  /* ================= Vérification bande casier d’une route ================= */
+  const opened = openId !== null ? routes.find((r) => r.id === openId) : undefined;
+  if (mode === "suivi" && opened) {
+    if (vq.isPending) return <Skeleton role="status" aria-label="Chargement de la vérification" className="h-96 w-full" />;
+    if (vq.isError && !vq.data) {
+      return (
+        <ConnectorErrorState
+          error={vq.error}
+          connector="Firebase"
+          action={<Button onClick={() => void vq.refetch()}>Réessayer</Button>}
+        />
+      );
+    }
+    return (
+      <RouteVerif
+        key={opened.id}
+        reorgId={reorgId}
+        depot={depot}
+        depotCode={depotCode}
+        route={opened}
+        existing={verifs[opened.id]}
+        onClose={() => setOpenId(null)}
+      />
+    );
+  }
+
   /* ================= Onglet « Suivi par route » ================= */
   if (!phase) {
     return (
@@ -585,7 +625,7 @@ export function RoutesPanel({
                     {t.code}
                   </th>
                 ))}
-                <td colSpan={2} className="border-l" />
+                <td colSpan={3} className="border-l" />
               </tr>
               <tr className="border-b bg-muted/40 text-left">
                 <th scope="col" className="sticky left-0 z-10 bg-muted px-3 py-2 font-semibold">
@@ -609,6 +649,9 @@ export function RoutesPanel({
                 ))}
                 <th scope="col" className="border-l px-3 py-2 font-semibold">
                   Avancement
+                </th>
+                <th scope="col" className="px-2 py-2 font-semibold whitespace-nowrap">
+                  Vérif. bande casier
                 </th>
                 <th scope="col" className="px-2 py-2">
                   <span className="sr-only">Actions</span>
@@ -644,13 +687,13 @@ export function RoutesPanel({
                     </td>
                   );
                 })}
-                <td colSpan={2} className="border-l" />
+                <td colSpan={3} className="border-l" />
               </tr>
             </thead>
             <tbody className="divide-y">
               {shown.length === 0 && (
                 <tr>
-                  <td colSpan={cols.length + 3} className="p-6 text-center text-muted-foreground">
+                  <td colSpan={cols.length + 4} className="p-6 text-center text-muted-foreground">
                     Aucune route ne correspond.
                   </td>
                 </tr>
@@ -697,6 +740,29 @@ export function RoutesPanel({
                           {n}/{colCodes.length}
                         </span>
                       </div>
+                    </td>
+                    <td className="px-2 py-1.5">
+                      {(() => {
+                        const sm = summary(verifs[r.id]?.data);
+                        return (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 whitespace-nowrap"
+                            onClick={() => setOpenId(r.id)}
+                            aria-label={`Vérification bande casier de la route ${r.name}`}
+                          >
+                            <ClipboardCheck aria-hidden="true" />
+                            {vq.isPending
+                              ? "…"
+                              : !sm
+                                ? "Commencer"
+                                : sm.corrections === 0
+                                  ? "Aucun changement"
+                                  : `${sm.corrections} changement${sm.corrections > 1 ? "s" : ""}${sm.ouvertes ? ` · ${sm.ouvertes} à faire` : ""}`}
+                          </Button>
+                        );
+                      })()}
                     </td>
                     <td className="px-2 py-1.5">
                       <Button

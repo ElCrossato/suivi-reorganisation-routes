@@ -5,12 +5,15 @@ Application web de suivi des réorganisations NRO (étapes A à G) pour l’équ
 - **Étapes NRO** : avancement de chaque tâche et sous-tâche, notes, documents de référence.
 - **Routes et pré-préparation** : routes du bureau, choix d’horaires du bureau, statut temps plein / temps partiel,
   et grille de suivi des tâches de l’étape A pour chaque route.
+- **Vérification bande casier** (onglet Suivi par route) : pour chaque route, bande à refaire, brouillons et
+  validation (régulière / route 1000), directoire, feuille détail des adresses corrigées, points à vérifier,
+  et rapport imprimable des changements apportés à la route.
 - Site : https://elcrossato.github.io/suivi-reorganisation-routes/
 
 ## Où sont les données ?
 
 - Dans **Cloud Firestore**, projet Firebase `cpc-compte-depenses`, collection `nro_reorganisations`
-  (un document par réorganisation : détails, avancement, notes, horaires et routes).
+  (un document par réorganisation : détails, avancement, notes, horaires, routes et vérifications `verifs`).
 - Les données sont **partagées** entre les membres de l’équipe. Un membre est un document de la collection
   `nro_membres` dont l’identifiant est son adresse Gmail (ex. `karl.exemple@gmail.com`).
 - Les règles d’accès sont dans `firestore.rules` (à copier dans Firebase → Firestore Database → Règles).

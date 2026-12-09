@@ -238,3 +238,29 @@ body {
     @apply font-sans;
   }
 }
+/* Impression du rapport de vérification : seule la zone .print-area est imprimée. */
+@media print {
+  @page {
+    size: letter portrait;
+    margin: 12mm;
+  }
+  body * {
+    visibility: hidden;
+  }
+  .print-area,
+  .print-area * {
+    visibility: visible;
+  }
+  .print-area {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    max-width: none;
+    padding: 0;
+    background: white;
+    color: black;
+  }
+  .no-print {
+    display: none !important;
+  }
+}
